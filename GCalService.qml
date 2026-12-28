@@ -61,7 +61,17 @@ Singleton {
         var out = []
         for (var j = 0; j < events.length; j++) {
             var ev = events[j]
-            if (ev && visibleMap[ev.account_id]) out.push(ev)
+            if (!ev) continue
+            var isVis = !!visibleMap[ev.account_id]
+            if (!isVis && Array.isArray(ev.account_ids)) {
+                for (var k = 0; k < ev.account_ids.length; k++) {
+                    if (visibleMap[ev.account_ids[k]]) {
+                        isVis = true
+                        break
+                    }
+                }
+            }
+            if (isVis) out.push(ev)
         }
         return out
     }

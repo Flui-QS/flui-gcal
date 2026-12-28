@@ -1996,6 +1996,75 @@ def sync_single_account(
         }
 
 
+def _norm_ts(val: str) -> str:
+    raw = (val or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.strftime("%Y-%m-%dT%H:%M")
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    except ValueError:
+        return raw[:16]
+
+
+def event_dedup_key(ev: dict[str, Any]) -> tuple[str, str, bool, str]:
+    title = " ".join(str(ev.get("summary") or "").lower().split())
+    ev_date = str(ev.get("date") or "").strip()
+    is_all_day = bool(ev.get("all_day"))
+    start_key = "" if is_all_day else _norm_ts(str(ev.get("start") or ""))
+    return (title, ev_date, is_all_day, start_key)
+
+
+def event_dedup_str(ev: dict[str, Any]) -> str:
+    title, ev_date, is_all_day, start_key = event_dedup_key(ev)
+    return f"{ev_date}|{'allday' if is_all_day else start_key}|{title}"
+
+
+def _event_richness(ev: dict[str, Any]) -> int:
+    score = 0
+    if ev.get("description"):
+        score += 2
+    if ev.get("location"):
+        score += 2
+    if ev.get("reminder_mins") is not None:
+        score += 1
+    return score
+
+
+def deduplicate_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse duplicate events across accounts/sub-calendars, keeping the richest copy."""
+    seen: dict[tuple[str, str, bool, str], dict[str, Any]] = {}
+    order: list[tuple[str, str, bool, str]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        key = event_dedup_key(ev)
+        acc_id = str(ev.get("account_id") or "")
+        if key not in seen:
+            entry = dict(ev)
+            entry["account_ids"] = [acc_id] if acc_id else []
+            seen[key] = entry
+            order.append(key)
+        else:
+            existing = seen[key]
+            acc_ids = existing.setdefault("account_ids", [])
+            if acc_id and acc_id not in acc_ids:
+                acc_ids.append(acc_id)
+            if _event_richness(ev) > _event_richness(existing):
+                winner = dict(ev)
+                winner["account_ids"] = acc_ids
+                if winner.get("reminder_mins") is None and existing.get("reminder_mins") is not None:
+                    winner["reminder_mins"] = existing["reminder_mins"]
+                    winner["reminder_reason"] = existing.get("reminder_reason", "")
+                seen[key] = winner
+            elif existing.get("reminder_mins") is None and ev.get("reminder_mins") is not None:
+                existing["reminder_mins"] = ev["reminder_mins"]
+                existing["reminder_reason"] = ev.get("reminder_reason", "")
+    return [seen[k] for k in order]
+
+
 def cmd_cached_events() -> None:
     """Return cached events immediately from disk (<10ms) with zero network I/O."""
     accounts = load_accounts()
@@ -2018,6 +2087,7 @@ def cmd_cached_events() -> None:
                 }
             )
 
+    merged = deduplicate_events(merged)
     merged.sort(key=lambda e: e.get("start", ""))
     print(
         json.dumps(
@@ -2095,6 +2165,7 @@ def cmd_events() -> None:
             }
         )
 
+    merged_events = deduplicate_events(merged_events)
     merged_events.sort(key=lambda e: e.get("start", ""))
     print(
         json.dumps(
@@ -2189,6 +2260,7 @@ def cmd_check_notifications() -> None:
         cached = read_json(account_cache_path(acc["id"]))
         if isinstance(cached, dict) and isinstance(cached.get("events"), list):
             all_events.extend(stamp_provenance(cached["events"], acc))
+    all_events = deduplicate_events(all_events)
     all_events.sort(key=lambda e: e.get("start", ""))
 
     # 1. Scheduled & missed individual event reminders
@@ -2212,6 +2284,7 @@ def cmd_check_notifications() -> None:
 
         summary = ev.get("summary") or "(No Title)"
         ev_key_id = ev.get("id") or f"{ev_date}:{summary}"
+        ev_canon = event_dedup_str(ev)
         prov_tag = f"{ev.get('provider_label', ev.get('provider', ''))}·{ev.get('account_label', '')}"
         time_short = ev.get("time_short") or ("All Day" if is_all_day else format_clock_time(start_local))
 
@@ -2232,6 +2305,7 @@ def cmd_check_notifications() -> None:
                     ev_date == yesterday_str
                     and not yesterday_digest_sent
                     and f"digest:{yesterday_str}:{ev_key_id}" not in sent
+                    and f"digest:{yesterday_str}:{ev_canon}" not in sent
                 ):
                     missed_digest_events.append((ev, time_short, summary, prov_tag))
                 continue
@@ -2244,8 +2318,9 @@ def cmd_check_notifications() -> None:
             else:
                 reason = f"Default reminder, {lead}m before" if lead > 0 else "At start time"
 
-        rem_key = f"rem:{ev_key_id}@{remind_at.isoformat()}"
-        if rem_key in sent:
+        rem_key = f"rem:{ev_canon}@{remind_at.isoformat()}"
+        legacy_rem_key = f"rem:{ev_key_id}@{remind_at.isoformat()}"
+        if rem_key in sent or legacy_rem_key in sent:
             continue
 
         delta_secs = (remind_at - now).total_seconds()
@@ -2267,12 +2342,15 @@ def cmd_check_notifications() -> None:
                     }
                 )
                 sent[rem_key] = now_ts
+                sent[legacy_rem_key] = now_ts
                 emitted_event_ids_this_tick.add(ev_key_id)
+                emitted_event_ids_this_tick.add(ev_canon)
             elif (
                 ev_date == yesterday_str
                 and daily_digest_on
                 and not yesterday_digest_sent
                 and f"digest:{yesterday_str}:{ev_key_id}" not in sent
+                and f"digest:{yesterday_str}:{ev_canon}" not in sent
             ):
                 missed_digest_events.append((ev, time_short, summary, prov_tag))
         else:
@@ -2285,11 +2363,14 @@ def cmd_check_notifications() -> None:
         digest_due: list[dict[str, str]] = []
         for ev, time_short, summary, prov_tag in today_digest_events:
             ev_key_id = ev.get("id") or f"{today_str}:{summary}"
-            ev_digest_key = f"digest:{today_str}:{ev_key_id}"
-            if ev_digest_key in sent:
+            ev_canon = event_dedup_str(ev)
+            ev_digest_key = f"digest:{today_str}:{ev_canon}"
+            legacy_digest_key = f"digest:{today_str}:{ev_key_id}"
+            if ev_digest_key in sent or legacy_digest_key in sent:
                 continue
             sent[ev_digest_key] = now_ts
-            if ev_key_id in emitted_event_ids_this_tick:
+            sent[legacy_digest_key] = now_ts
+            if ev_key_id in emitted_event_ids_this_tick or ev_canon in emitted_event_ids_this_tick:
                 continue
             body = f"{time_short} • {prov_tag}"
             if ev.get("location"):
@@ -2305,10 +2386,18 @@ def cmd_check_notifications() -> None:
 
         for ev, time_short, summary, prov_tag in missed_digest_events:
             ev_key_id = ev.get("id") or f"{yesterday_str}:{summary}"
-            ev_missed_key = f"digest:{yesterday_str}:{ev_key_id}"
-            if ev_missed_key in sent or ev_key_id in emitted_event_ids_this_tick:
+            ev_canon = event_dedup_str(ev)
+            ev_missed_key = f"digest:{yesterday_str}:{ev_canon}"
+            legacy_missed_key = f"digest:{yesterday_str}:{ev_key_id}"
+            if (
+                ev_missed_key in sent
+                or legacy_missed_key in sent
+                or ev_key_id in emitted_event_ids_this_tick
+                or ev_canon in emitted_event_ids_this_tick
+            ):
                 continue
             sent[ev_missed_key] = now_ts
+            sent[legacy_missed_key] = now_ts
             body = f"Yesterday ({yesterday_str}) · {time_short} • {prov_tag}\nMissed daily notification"
             if ev.get("location"):
                 body += f"\nLocation: {ev['location']}"
