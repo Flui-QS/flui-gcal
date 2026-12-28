@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    name: Validate Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate manifest, files, and Flui.* imports
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, sys
+
+          with open("plugin.json", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          for key in ("id", "name", "version", "category"):
+              assert manifest.get(key), f"plugin.json missing required field: {key}"
+
+          entry = manifest.get("entry") or {}
+          for k, rel in entry.items():
+              assert os.path.isfile(rel), f"Missing entry.{k}: {rel}"
+
+          panel = manifest.get("panel") or {}
+          if panel.get("view"):
+              assert os.path.isfile(panel["view"]), f"Missing panel.view: {panel['view']}"
+
+          for ext in manifest.get("extensions") or []:
+              assert ext.get("slot"), "Extension entry missing slot"
+              src = ext.get("source")
+              assert src and os.path.isfile(src), f"Missing extension source: {src}"
+
+          bad_imports = []
+          for qml in glob.glob("**/*.qml", recursive=True):
+              with open(qml, encoding="utf-8") as f:
+                  for lineno, line in enumerate(f, 1):
+                      if 'import "..' in line or "import '.." in line:
+                          bad_imports.append(f"{qml}:{lineno}: {line.strip()}")
+
+          if bad_imports:
+              print("Found relative parent imports (use Flui.* modules instead):", file=sys.stderr)
+              for b in bad_imports:
+                  print(" ", b, file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Plugin '{manifest['id']}' v{manifest['version']} validated OK.")
+          PY
+
+      - name: Check Python syntax
+        run: python3 -m py_compile gcal.py
+
