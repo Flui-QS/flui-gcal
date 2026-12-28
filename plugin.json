@@ -1,0 +1,30 @@
+{
+  "id": "gcal-sync",
+  "name": "Calendar Sync",
+  "version": "1.2.0",
+  "author": "caveman210",
+  "description": "Concurrent multi-provider, multi-account calendar sync (Google, Outlook, Apple iCloud, Proton, CalDAV, iCal).",
+  "icon": "󰃭",
+  "category": "productivity",
+  "enabled": true,
+  "deps": ["python3"],
+  "entry": {
+    "service": "Service.qml",
+    "settings": "Settings.qml"
+  },
+  "panel": {
+    "view": "CalendarSetupView.qml"
+  },
+  "extensions": [
+    {
+      "slot": "calendar.events",
+      "source": "GCalAgenda.qml",
+      "position": "append"
+    },
+    {
+      "slot": "settings.rows",
+      "source": "SettingsRow.qml",
+      "position": "append"
+    }
+  ]
+}
